@@ -7,9 +7,11 @@ import io.openlineage.client.OpenLineageConfig;
 import io.openlineage.client.job.JobConfig;
 import io.openlineage.client.run.RunConfig;
 import io.openlineage.client.utils.TagField;
+import io.openlineage.spark.agent.ArgumentParser;
 import io.openlineage.spark.agent.Versions;
 import io.openlineage.spark.agent.util.SparkSessionUtils;
 import io.openlineage.spark.api.SparkOpenLineageConfig;
+import lombok.Getter;
 import lombok.NonNull;
 import lombok.ToString;
 import lombok.experimental.Delegate;
@@ -17,10 +19,12 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.spark.sql.SparkSession;
 
 import java.util.*;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -30,57 +34,79 @@ import static io.openlineage.spark.agent.ArgumentParser.SPARK_CONF_PARENT_RUN_ID
 @ToString
 public final class ProxyTransportWrapper extends Transport implements ProxyTransportControllable {
 
+    // all relevant info at a SparkSession level
+    private class SessionInfo {
+
+        private final ConcurrentLinkedQueue<OpenLineage.DatasetEvent> datasetEvents = new ConcurrentLinkedQueue<>();
+        private final ConcurrentLinkedQueue<OpenLineage.RunEvent> runEvents = new ConcurrentLinkedQueue<>();
+        private final ConcurrentLinkedQueue<OpenLineage.JobEvent> jobEvents = new ConcurrentLinkedQueue<>();
+        private final SparkOpenLineageConfig sessionConfig;
+
+        // synchronisation is already on the SessionInfo itself
+        private OpenLineage.TagsJobFacet jobTagFacet;
+        private OpenLineage.TagsRunFacet runTagFacet;
+
+        private SessionInfo(SparkSession session){
+            sessionConfig = ArgumentParser.parse(session.sparkContext().conf());
+        }
+
+        private SessionInfo(SparkOpenLineageConfig conf){
+            sessionConfig = conf;
+        }
+
+    }
+
     private final Transport underlying;
     private final SparkOpenLineageConfig config;
     // all caches are forced to be concurrent as emitAll will be called from multiple different threads on SparkConnect
     // these events are application level, captured but never published
-    private final Map<String, ConcurrentLinkedQueue<OpenLineage.DatasetEvent>> defaultDatasetEvents = new MapMaker().makeMap();
-    private final Map<String, ConcurrentLinkedQueue<OpenLineage.RunEvent>> defaultRunEvents = new MapMaker().makeMap();
-    private final Map<String, ConcurrentLinkedQueue<OpenLineage.JobEvent>> defaultJobEvents = new MapMaker().makeMap();
-
-    private final Map<SparkSession, ConcurrentLinkedQueue<OpenLineage.DatasetEvent>> datasetEvents;
-    private final Map<SparkSession, ConcurrentLinkedQueue<OpenLineage.RunEvent>> runEvents;
-    private final Map<SparkSession, ConcurrentLinkedQueue<OpenLineage.JobEvent>> jobEvents;
+    private final SessionInfo defaultSessionInfo;
+    private final Map<SparkSession, SessionInfo> sessionCache;
     private final OpenLineage ol;
     private final boolean mergeEventsByType = Objects.equals(System.getenv().getOrDefault("OPENLINEAGE__MERGE_EVENTS_BY_TYPE", "true"), "true");
     private final String applicationId;
 
-    private OpenLineage.TagsJobFacet jobTagFacet;
-    private OpenLineage.TagsRunFacet runTagFacet;
-    private String parentRunID;
-
     public ProxyTransportWrapper(@NonNull SparkOpenLineageConfig config, @NonNull Transport underlying, @NonNull String applicationId) {
         this.underlying = underlying;
         this.config = config;
+        defaultSessionInfo = new SessionInfo(config);
 
         boolean useWeakRef = Objects.equals(System.getenv().getOrDefault("OPENLINEAGE__PROXY_USE_WEAK_REF", "true"), "true");
         int concurrencyLevel = Integer.parseInt(System.getenv().getOrDefault("OPENLINEAGE__PROXY_CONCURRENCY_LEVEL", "4"));
 
         if (useWeakRef) {
-            this.runEvents = new MapMaker().concurrencyLevel(concurrencyLevel).weakKeys().makeMap();
-            this.jobEvents = new MapMaker().concurrencyLevel(concurrencyLevel).weakKeys().makeMap();
+            this.sessionCache = new MapMaker().concurrencyLevel(concurrencyLevel).weakKeys().makeMap();
         } else {
-            this.runEvents = new MapMaker().concurrencyLevel(concurrencyLevel).makeMap();
-            this.jobEvents = new MapMaker().concurrencyLevel(concurrencyLevel).makeMap();
+            this.sessionCache = new MapMaker().concurrencyLevel(concurrencyLevel).makeMap();
         }
-        this.datasetEvents = new MapMaker().concurrencyLevel(concurrencyLevel).weakKeys().makeMap();
+
         this.ol = new OpenLineage(Versions.OPEN_LINEAGE_PRODUCER_URI);
         ProxyTransportRemote.setControllable(this);
         this.applicationId = applicationId;
     }
 
+    private SessionInfo infoFromSparkSession() {
+        var sess = activeSession();
+        if (sess == null) {
+            return defaultSessionInfo;
+        } else {
+            if (!sessionCache.containsKey(sess)) {
+                sessionCache.putIfAbsent(sess, new SessionInfo(sess));
+            }
+            var info = sessionCache.get(sess);
+            return info;
+        }
+    }
+
     @Override
     public void emit(@NonNull OpenLineage.RunEvent event) {
         putOrAppend(
-                runEvents,
-                defaultRunEvents,
-                activeSession(),
-                applicationId,
+                s -> s.runEvents,
                 EventMergerV2.combine(
                         ol,
                         event,
-                        Optional.of(getJobTagsFromConfig(config)),
-                        Optional.of(getRunTagsFromConfig(config))
+                        Optional.of(getJobTagsFromConfig()),
+                        Optional.of(getRunTagsFromConfig())
                 )
         );
     }
@@ -94,14 +120,11 @@ public final class ProxyTransportWrapper extends Transport implements ProxyTrans
     @Override
     public void emit(@NonNull OpenLineage.JobEvent event) {
         putOrAppend(
-                jobEvents,
-                defaultJobEvents,
-                activeSession(),
-                applicationId,
+                s -> s.jobEvents,
                 EventMergerV2.combine(
                         ol,
                         event,
-                        Optional.of(getJobTagsFromConfig(config))
+                        Optional.of(getJobTagsFromConfig())
                 )
         );
     }
@@ -114,12 +137,14 @@ public final class ProxyTransportWrapper extends Transport implements ProxyTrans
     @Override
     public void emitAll() {
 
-        var runRecords = runEvents.remove(activeSession());
+        var sessionInfo = sessionCache.remove(activeSession());
+
+        var runRecords = sessionInfo.runEvents;
         if (runRecords == null) {
             runRecords = new ConcurrentLinkedQueue<>();
         }
 
-        var jobRecords = jobEvents.remove(activeSession());
+        var jobRecords = sessionInfo.jobEvents;
         if (jobRecords == null) {
             jobRecords = new ConcurrentLinkedQueue<>();
         }
@@ -141,7 +166,7 @@ public final class ProxyTransportWrapper extends Transport implements ProxyTrans
                 var jobTags = Stream.concat(
                         jobRecords.stream().map(x -> x.getJob().getFacets().getTags()),
                         groupedRunEvents.values().stream().flatMap(x -> getJobTagsFacets(x).stream())
-                ).reduce((l, r) -> EventMergerV2.combineWithTags(ol, l, r, getJobTagsFromConfig(config)));
+                ).reduce((l, r) -> EventMergerV2.combineWithTags(ol, l, r, getJobTagsFromConfig()));
 
                 if (jobTags.isPresent()) {
                     log.debug("jobTags merged: {}", jobTags.get().toString());
@@ -151,7 +176,7 @@ public final class ProxyTransportWrapper extends Transport implements ProxyTrans
 
                 var runTags = groupedRunEvents.values().stream()
                         .flatMap(x -> getRunTagFacets(x).stream())
-                        .reduce((l, r) -> EventMergerV2.combineWithTags(ol, l, r, getRunTagsFromConfig(config)));
+                        .reduce((l, r) -> EventMergerV2.combineWithTags(ol, l, r, getRunTagsFromConfig()));
 
                 if (runTags.isPresent()) {
                     log.debug("runTags merged: {}", runTags.get().toString());
@@ -163,6 +188,8 @@ public final class ProxyTransportWrapper extends Transport implements ProxyTrans
                     var evt = EventMergerV2.combine(ol, x, jobTags, runTags);
                     if (underlying != null) {
                         logEmittingEvent(evt);
+                        // System.out.println();System.out.println(OpenLineageClientUtils.toJson(evt));System.out.println();
+
                         underlying.emit(evt);
                     } else {
                         logEmittingEvent(evt);
@@ -178,7 +205,10 @@ public final class ProxyTransportWrapper extends Transport implements ProxyTrans
 
                 Consumer<OpenLineage.JobEvent> jobEventWithJobTagsF = (x) -> {
                     logEmittingEvent(x);
-                    underlying.emit(EventMergerV2.combine(ol, x, jobTags));
+                    var evt = EventMergerV2.combine(ol, x, jobTags);
+                    //System.out.println();System.out.println(OpenLineageClientUtils.toJson(evt));System.out.println();
+
+                    underlying.emit(evt);
                 };
 
                 jobRecords.forEach(jobEventWithJobTagsF);
@@ -220,8 +250,9 @@ public final class ProxyTransportWrapper extends Transport implements ProxyTrans
         return xTags;
     }
 
-    private OpenLineage.TagsRunFacet getRunTagsFromConfig(SparkOpenLineageConfig config) {
-        if (runTagFacet == null) {
+    private OpenLineage.TagsRunFacet getRunTagsFromConfig() {
+        var info = infoFromSparkSession();
+        if (info.runTagFacet == null) {
             var fields = parseRunTagsFromConfig(config);
             if (fields.isEmpty()) {
                 log.debug("runTagFields are empty");
@@ -242,16 +273,17 @@ public final class ProxyTransportWrapper extends Transport implements ProxyTrans
 
             fields.forEach(x -> log.debug("runTagFields merged: {}", x.toString()));
 
-            runTagFacet = b
+            info.runTagFacet = b
                     .tags(items)
                     .build();
 
         }
-        return runTagFacet;
+        return info.runTagFacet;
     }
 
-    private OpenLineage.TagsJobFacet getJobTagsFromConfig(SparkOpenLineageConfig config) {
-        if (jobTagFacet == null) {
+    private OpenLineage.TagsJobFacet getJobTagsFromConfig() {
+        var info = infoFromSparkSession();
+        if (info.jobTagFacet == null) {
             var fields = parseJobTagsFromConfig(config);
             if (fields.isEmpty()) {
                 log.debug("jobTagFields are empty");
@@ -273,12 +305,12 @@ public final class ProxyTransportWrapper extends Transport implements ProxyTrans
 
             items.forEach(x -> log.debug("jobTagFields merged: {}", x.toString()));
 
-            jobTagFacet = b
+            info.jobTagFacet = b
                     .tags(items)
                     .build();
 
         }
-        return jobTagFacet;
+        return info.jobTagFacet;
     }
 
     private void emitForKey(OpenLineage.RunEvent.EventType key, Map<OpenLineage.RunEvent.EventType, OpenLineage.RunEvent> dict, Consumer<OpenLineage.RunEvent> emitF) {
@@ -340,20 +372,10 @@ public final class ProxyTransportWrapper extends Transport implements ProxyTrans
         }
     }
 
-    public static <K, T extends OpenLineage.BaseEvent> ConcurrentLinkedQueue<T> putOrAppend(Map<K, ConcurrentLinkedQueue<T>> dict, K key, T event) {
-        dict.putIfAbsent(key, new ConcurrentLinkedQueue<>());
-        var q = dict.get(key);
-        q.add(event);
-        return q;
-    }
-
-    public static <T extends OpenLineage.BaseEvent> ConcurrentLinkedQueue<T> putOrAppend(Map<SparkSession, ConcurrentLinkedQueue<T>> dict, Map<String, ConcurrentLinkedQueue<T>> defaultDict, SparkSession key, String applicationId, T event) {
+    private <T extends OpenLineage.BaseEvent> void putOrAppend(Function<SessionInfo, ConcurrentLinkedQueue<T>> add, T event) {
         log.debug("storing event {} before emitting: [ {} ]", event.getClass().getCanonicalName(), OpenLineageClientUtils.toJson(event));
-        if (key != null) {
-            return putOrAppend(dict, key, event);
-        } else {
-            return putOrAppend(defaultDict, applicationId, event);
-        }
+        var info = infoFromSparkSession();
+        add.apply(info).add(event);
     }
 
     public static List<TagField> getTagsFromSparkSession(String key) {
